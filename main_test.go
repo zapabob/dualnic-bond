@@ -2,6 +2,8 @@ package main
 
 import (
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 )
@@ -120,6 +122,40 @@ func TestProbeConfNormalize(t *testing.T) {
 	c := probeConf{}.normalize()
 	if c.Target != "1.1.1.1:443" || c.IntervalMs != 5000 || c.MaxRttMs != 150 || c.MaxLossPct != 20 {
 		t.Fatalf("probe defaults not applied: %+v", c)
+	}
+}
+
+func TestAutoSplitEligible(t *testing.T) {
+	p := &proxy{
+		ifaces:    makeIfaces(t, "10.0.0.1", "10.0.0.2"),
+		splitConf: fetchSplitConf{MinBytes: 1 << 20, Segments: 4},
+	}
+	get := func() *http.Request { return httptest.NewRequest(http.MethodGet, "http://example.com/big.bin", nil) }
+	rangeOK := http.Header{"Accept-Ranges": {"bytes"}, "Content-Length": {"2000000"}}
+	resp := func(h http.Header, code int) *http.Response {
+		return &http.Response{StatusCode: code, Header: h}
+	}
+
+	if _, ok := p.autoSplitEligible(get(), resp(rangeOK, http.StatusOK)); !ok {
+		t.Fatal("large GET with ranges should be eligible")
+	}
+	if _, ok := p.autoSplitEligible(get(), resp(http.Header{"Content-Length": {"2000000"}}, http.StatusOK)); ok {
+		t.Fatal("missing Accept-Ranges must be ineligible")
+	}
+	if _, ok := p.autoSplitEligible(get(), resp(http.Header{"Accept-Ranges": {"bytes"}, "Content-Length": {"1000"}}, http.StatusOK)); ok {
+		t.Fatal("small body must be ineligible")
+	}
+	req := get()
+	req.Header.Set("Range", "bytes=0-10")
+	if _, ok := p.autoSplitEligible(req, resp(rangeOK, http.StatusOK)); ok {
+		t.Fatal("client Range requests must be ineligible")
+	}
+	if _, ok := p.autoSplitEligible(get(), resp(rangeOK, http.StatusPartialContent)); ok {
+		t.Fatal("non-200 must be ineligible")
+	}
+	single := &proxy{ifaces: makeIfaces(t, "10.0.0.1"), splitConf: p.splitConf}
+	if _, ok := single.autoSplitEligible(get(), resp(rangeOK, http.StatusOK)); ok {
+		t.Fatal("single interface must be ineligible")
 	}
 }
 

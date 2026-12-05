@@ -256,6 +256,9 @@ func (p *proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlePlainHTTP forwards an absolute-form HTTP request through a bound transport.
+// Large GET responses from range-capable servers are split across interfaces
+// transparently, so plain-HTTP downloads get the same acceleration as /fetch
+// without the client changing anything.
 func (p *proxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	f := pick(p.ifaces, p.strategy, &p.rr, &p.sticky, p.probeCfg)
 	if f == nil {
@@ -274,11 +277,46 @@ func (p *proxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	slog.Info("http", "host", r.URL.Host, "status", resp.StatusCode, "iface", f.cfg.Name)
+
+	if total, ok := p.autoSplitEligible(r, resp); ok {
+		resp.Body.Close()
+		slog.Info("auto-split", "host", r.URL.Host, "bytes", total, "segments", p.splitConf.Segments)
+		copyHeaders(w.Header(), resp.Header)
+		w.Header().Del("Transfer-Encoding")
+		w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+		w.WriteHeader(http.StatusOK)
+		if err := p.splitDownload(r.Context(), outReq.URL, total, w); err != nil {
+			slog.Warn("auto-split aborted", "err", err)
+		}
+		return
+	}
+
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		slog.Warn("client copy aborted", "err", err)
 	}
+}
+
+// autoSplitEligible decides whether a proxied response should be re-fetched as
+// range segments. Requirements: plain GET, 200 response, no client Range
+// header, server advertising byte ranges, known size over the split minimum,
+// and at least two interfaces to spread the segments across.
+func (p *proxy) autoSplitEligible(r *http.Request, resp *http.Response) (int64, bool) {
+	if r.Method != http.MethodGet || resp.StatusCode != http.StatusOK || r.Header.Get("Range") != "" {
+		return 0, false
+	}
+	if !strings.Contains(resp.Header.Get("Accept-Ranges"), "bytes") {
+		return 0, false
+	}
+	if len(p.ifaces) < 2 || p.splitConf.Segments <= 1 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	if err != nil || n < p.splitConf.MinBytes {
+		return 0, false
+	}
+	return n, true
 }
 
 var hopHeaders = []string{
@@ -369,10 +407,22 @@ func (p *proxy) streamSingle(w http.ResponseWriter, r *http.Request, u *url.URL,
 	io.Copy(w, resp.Body)
 }
 
-// streamSplit downloads the file in N range segments, each bound to a
-// different interface, buffering segments into temp files and streaming the
-// merged result to the client in order.
+// streamSplit serves /fetch: it sets response headers and streams the file
+// downloaded as range segments spread across the configured interfaces.
 func (p *proxy) streamSplit(w http.ResponseWriter, r *http.Request, u *url.URL, total int64) {
+	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	slog.Info("fetch-split", "url", u.Host, "bytes", total, "segments", p.splitConf.Segments)
+	if err := p.splitDownload(r.Context(), u, total, w); err != nil {
+		slog.Warn("fetch-split aborted", "err", err)
+	}
+}
+
+// splitDownload fetches [0,total) in N range segments, each bound to a
+// different interface, buffering segments into temp files and then writing the
+// merged result to dst in order. Headers are the caller's responsibility.
+func (p *proxy) splitDownload(ctx context.Context, u *url.URL, total int64, dst io.Writer) error {
 	nSeg := p.splitConf.Segments
 	if nSeg > 16 {
 		nSeg = 16 // cap fan-out to keep server load and temp disk bounded
@@ -380,7 +430,6 @@ func (p *proxy) streamSplit(w http.ResponseWriter, r *http.Request, u *url.URL, 
 	segSize := total / int64(nSeg)
 
 	type part struct {
-		idx  int
 		path string
 		err  error
 	}
@@ -388,8 +437,7 @@ func (p *proxy) streamSplit(w http.ResponseWriter, r *http.Request, u *url.URL, 
 	var wg sync.WaitGroup
 	tmpDir, err := os.MkdirTemp("", "dualnic-bond-*")
 	if err != nil {
-		http.Error(w, "fetch: temp dir: "+err.Error(), http.StatusInternalServerError)
-		return
+		return fmt.Errorf("temp dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -403,9 +451,9 @@ func (p *proxy) streamSplit(w http.ResponseWriter, r *http.Request, u *url.URL, 
 				end = total - 1 // last segment carries the remainder
 			}
 			f := p.ifaces[uint64(i)%uint64(len(p.ifaces))]
-			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 			if err != nil {
-				results[i] = part{idx: i, err: err}
+				results[i] = part{err: err}
 				return
 			}
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
@@ -413,53 +461,82 @@ func (p *proxy) streamSplit(w http.ResponseWriter, r *http.Request, u *url.URL, 
 			resp, err := f.transport.RoundTrip(req)
 			f.inflight.Add(-1)
 			if err != nil {
-				results[i] = part{idx: i, err: err}
+				results[i] = part{err: err}
 				return
 			}
 			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusPartialContent {
-				results[i] = part{idx: i, err: fmt.Errorf("segment %d: status %d", i, resp.StatusCode)}
+				results[i] = part{err: fmt.Errorf("segment %d: status %d", i, resp.StatusCode)}
 				return
 			}
 			path := filepath.Join(tmpDir, strconv.Itoa(i))
 			out, err := os.Create(path)
 			if err != nil {
-				results[i] = part{idx: i, err: err}
+				results[i] = part{err: err}
 				return
 			}
 			defer out.Close()
 			if _, err = io.Copy(out, resp.Body); err != nil {
-				results[i] = part{idx: i, err: err}
+				results[i] = part{err: err}
 				return
 			}
-			results[i] = part{idx: i, path: path}
+			results[i] = part{path: path}
 		}(i)
 	}
 	wg.Wait()
-	for _, res := range results {
+	for i, res := range results {
 		if res.err != nil {
-			slog.Warn("segment failed", "err", res.err)
-			http.Error(w, "fetch: "+res.err.Error(), http.StatusBadGateway)
-			return
+			return fmt.Errorf("segment %d: %w", i, res.err)
 		}
 	}
-
-	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.WriteHeader(http.StatusOK)
-	slog.Info("fetch-split", "url", u.Host, "bytes", total, "segments", nSeg)
 	for _, res := range results {
 		in, err := os.Open(res.path)
 		if err != nil {
-			slog.Warn("post-merge open failed; stream truncated", "err", err)
-			return
+			return fmt.Errorf("merge open: %w", err)
 		}
-		if _, err := io.Copy(w, in); err != nil {
-			in.Close()
-			return
-		}
+		_, err = io.Copy(dst, in)
 		in.Close()
+		if err != nil {
+			return fmt.Errorf("merge copy: %w", err)
+		}
 	}
+	return nil
+}
+
+// runFetchHelper downloads one URL through the local proxy's /fetch endpoint,
+// which automatically picks a single stream or a range-split transfer. The
+// output name defaults to the basename of the URL path.
+func runFetchHelper(listen, rawURL, out string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("url must be http(s) with a host")
+	}
+	if out == "" {
+		out = filepath.Base(u.Path)
+		if out == "" || out == "." || out == "/" {
+			out = "download.bin"
+		}
+	}
+	proxyURL := "http://" + listen + "/fetch?url=" + url.QueryEscape(rawURL)
+	resp, err := http.Get(proxyURL)
+	if err != nil {
+		return fmt.Errorf("proxy request (is dualnic-bond running?): %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("proxy status %s", resp.Status)
+	}
+	f, err := os.Create(out)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", out, err)
+	}
+	defer f.Close()
+	n, err := io.Copy(f, resp.Body)
+	if err != nil {
+		return fmt.Errorf("download: %w", err)
+	}
+	slog.Info("fetched", "url", u.Host, "file", out, "bytes", n)
+	return nil
 }
 
 // loadConfig reads and validates the JSON configuration file.
@@ -502,6 +579,8 @@ func loadConfig(path string) (*config, error) {
 
 func main() {
 	cfgPath := flag.String("config", "config.json", "path to JSON config")
+	fetchURL := flag.String("fetch", "", "download a URL through the running proxy with automatic range-split, then exit")
+	outPath := flag.String("o", "", "output file for -fetch (default: basename of the URL path)")
 	flag.Parse()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
@@ -509,6 +588,13 @@ func main() {
 	if err != nil {
 		slog.Error("config error", "err", err)
 		os.Exit(1)
+	}
+	if *fetchURL != "" {
+		if err := runFetchHelper(cfg.Listen, *fetchURL, *outPath); err != nil {
+			slog.Error("fetch failed", "err", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	p := &proxy{strategy: cfg.Strategy, splitConf: cfg.FetchSplit, probeCfg: cfg.Probe}

@@ -38,7 +38,16 @@ curl.exe -x http://127.0.0.1:3128 https://speed.cloudflare.com/__down?bytes=5000
 
 # 大きなファイルは分割合算ダウンロード (/fetch)
 curl.exe "http://127.0.0.1:3128/fetch?url=https%3A%2F%2Fexample.com%2Fbig.zip" -o big.zip
+
+# ワンコマンド版（自動で分割合算、出力名はURLから自動決定）
+.\dualnic-bond.exe -config .\config.json -fetch "https://example.com/big.zip" -o big.zip
 ```
+
+## 自動分割合算
+
+- **通常HTTP (http://) の大きなGET** はプロキシが透過検知し、サーバーが Range 対応なら自動で分割合算（クライアント側の変更不要）
+- **`-fetch` ヘルパー**は https でも常に自動判定（8MB以上かつ Range 対応なら分割、それ以外は単一ストリーム）
+- 条件: `fetchSplit.minBytes` 以上・`Accept-Ranges: bytes`・2NIC以上・クライアントが Range 指定していないこと
 
 システム全体で使う場合は Windows の「プロキシ設定」に `127.0.0.1:3128` を指定します。
 
