@@ -1,0 +1,19 @@
+{
+  "listen": "127.0.0.1:3128",
+  "strategy": "latency",
+  "interfaces": [
+    { "name": "ethernet", "ip": "192.168.1.10" },
+    { "name": "wifi", "ip": "192.168.1.20" }
+  ],
+  "probe": {
+    "target": "1.1.1.1:443",
+    "intervalMs": 5000,
+    "maxRttMs": 150,
+    "maxLossPct": 20
+  },
+  "fetchSplit": {
+    "minBytes": 8388608,
+    "segments": 4,
+    "probeTimeoutMs": 8000
+  }
+}

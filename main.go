@@ -1,0 +1,554 @@
+// Command dualnic-bond runs a local HTTP proxy that distributes outbound TCP
+// connections across multiple physical network interfaces, and exposes a
+// range-split accelerated download endpoint for large HTTP(S) files.
+//
+// Design notes:
+//   - A single TCP stream can only use one interface, so the proxy improves
+//     aggregate throughput when clients open many connections (browsers,
+//     agents, download managers) by spreading them over the configured NICs.
+//   - The /fetch?url= endpoint splits one large download into HTTP Range
+//     segments bound to different interfaces, which speeds up single-file
+//     downloads from servers that support ranges.
+//   - Listens on loopback only; there is no authentication because the proxy
+//     is not intended to be reachable from other hosts.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// config is the on-disk configuration shape.
+type config struct {
+	Listen     string         `json:"listen"`     // e.g. "127.0.0.1:3128"
+	Strategy   string         `json:"strategy"`   // "balanced", "round-robin" or "latency"
+	Interfaces []ifaceConfig  `json:"interfaces"` // physical NICs to use
+	FetchSplit fetchSplitConf `json:"fetchSplit"`
+	Probe      probeConf      `json:"probe"` // RTT/loss probing for the latency strategy
+}
+
+type ifaceConfig struct {
+	Name string `json:"name"` // human-readable label for logs
+	IP   string `json:"ip"`   // source IPv4 assigned to the NIC
+}
+
+type fetchSplitConf struct {
+	MinBytes     int64 `json:"minBytes"`       // do not split files smaller than this
+	Segments     int   `json:"segments"`       // range segments per download
+	ProbeTimeout int   `json:"probeTimeoutMs"` // range-probe timeout in ms
+}
+
+// iface is a runtime NIC with its own bound dialer/transport and metrics.
+type iface struct {
+	cfg       ifaceConfig
+	inflight  atomic.Int64
+	bytes     atomic.Int64
+	transport *http.Transport
+	health    *health
+}
+
+// newIface builds the per-NIC dialer and transport. LocalAddr binding makes
+// every connection opened through this iface go out over that physical NIC.
+func newIface(cfg ifaceConfig) (*iface, error) {
+	ip := net.ParseIP(cfg.IP)
+	if ip == nil {
+		return nil, fmt.Errorf("interface %q: invalid IP %q", cfg.Name, cfg.IP)
+	}
+	local := &net.TCPAddr{IP: ip}
+	dialer := &net.Dialer{LocalAddr: local, Timeout: 15 * time.Second}
+	transport := &http.Transport{
+		DialContext:         dialer.DialContext,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	return &iface{cfg: cfg, transport: transport, health: &health{}}, nil
+}
+
+// pick returns the iface chosen by the strategy. rr is the round-robin cursor.
+// sticky carries the previous latency-strategy choice across calls; pc holds
+// the health thresholds used by the latency strategy.
+func pick(ifaces []*iface, strategy string, rr *atomic.Uint64, sticky *atomic.Pointer[iface], pc probeConf) *iface {
+	if len(ifaces) == 0 {
+		return nil
+	}
+	if strategy == "latency" && len(ifaces) > 1 {
+		return pickLatency(ifaces, rr, sticky, pc)
+	}
+	if strategy == "round-robin" || len(ifaces) == 1 {
+		return ifaces[rr.Add(1)%uint64(len(ifaces))]
+	}
+	// balanced: least in-flight connections; ties broken by cursor for fairness.
+	best := ifaces[0]
+	bestLoad := best.inflight.Load()
+	for _, f := range ifaces[1:] {
+		if l := f.inflight.Load(); l < bestLoad {
+			best, bestLoad = f, l
+		}
+	}
+	return best
+}
+
+// pickLatency routes new connections to the healthy interface with the lowest
+// smoothed RTT. Degraded interfaces (RTT or loss over threshold) are excluded;
+// if every interface is degraded the round-robin cursor still routes traffic,
+// because a degraded path beats no path. Stickiness avoids flapping: the
+// current choice is kept unless another healthy iface is over 30% faster.
+func pickLatency(ifaces []*iface, rr *atomic.Uint64, sticky *atomic.Pointer[iface], pc probeConf) *iface {
+	maxRtt := time.Duration(pc.MaxRttMs) * time.Millisecond
+	maxLoss := int64(pc.MaxLossPct)
+	var best *iface
+	var bestRtt int64 = 1 << 62
+	for _, f := range ifaces {
+		if !f.health.healthy(maxRtt, maxLoss) {
+			continue
+		}
+		rtt := f.health.rttUs.Load()
+		if rtt == 0 {
+			rtt = bestRtt // no sample yet: eligible but not preferred
+		}
+		if rtt < bestRtt {
+			best, bestRtt = f, rtt
+		}
+	}
+	if best == nil {
+		return ifaces[rr.Add(1)%uint64(len(ifaces))]
+	}
+	if s := sticky.Load(); s != nil && s.health.healthy(maxRtt, maxLoss) {
+		if s.health.rttUs.Load() <= bestRtt*13/10 {
+			return s
+		}
+	}
+	sticky.Store(best)
+	return best
+}
+
+// proxy holds runtime state shared by all handlers.
+type proxy struct {
+	ifaces    []*iface
+	strategy  string
+	rr        atomic.Uint64
+	sticky    atomic.Pointer[iface] // last latency-strategy choice
+	splitConf fetchSplitConf
+	probeCfg  probeConf
+	client    *http.Client // unbound fallback for resilience
+}
+
+// dialBound dials host:port through the next iface chosen by the strategy.
+// If the bound dial fails (NIC down, DHCP changed the IP) it falls back to the
+// system default route so that a dead NIC degrades service instead of ending it.
+func (p *proxy) dialBound(ctx context.Context, hostPort string) (net.Conn, *iface, error) {
+	for {
+		f := pick(p.ifaces, p.strategy, &p.rr, &p.sticky, p.probeCfg)
+		if f == nil {
+			break
+		}
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(f.cfg.IP)}, Timeout: 15 * time.Second}
+		f.inflight.Add(1)
+		c, err := d.DialContext(ctx, "tcp", hostPort)
+		if err == nil {
+			c = &countingConn{Conn: c, iface: f}
+			return c, f, nil
+		}
+		f.inflight.Add(-1)
+		slog.Warn("bound dial failed, falling back", "iface", f.cfg.Name, "ip", f.cfg.IP, "err", err)
+		// Degrade gracefully: drop the failed NIC from rotation for this call by
+		// retrying once without binding. A subsequent run re-tries the NIC.
+		break
+	}
+	c, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", hostPort)
+	return c, nil, err
+}
+
+// countingConn accounts per-NIC traffic for the balanced strategy and logs.
+type countingConn struct {
+	net.Conn
+	iface *iface
+	once  sync.Once
+}
+
+func (c *countingConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.iface.bytes.Add(int64(n))
+	return n, err
+}
+
+func (c *countingConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.iface.bytes.Add(int64(n))
+	return n, err
+}
+
+func (c *countingConn) Close() error {
+	c.once.Do(func() { c.iface.inflight.Add(-1) })
+	return c.Conn.Close()
+}
+
+// ServeHTTP implements the HTTP proxy: CONNECT tunneling plus absolute-form
+// plain HTTP requests.
+func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/fetch") {
+		p.handleFetch(w, r)
+		return
+	}
+	if r.Method == http.MethodConnect {
+		p.handleConnect(w, r)
+		return
+	}
+	if r.URL.Host == "" {
+		http.Error(w, "proxy: absolute-form request required", http.StatusBadRequest)
+		return
+	}
+	p.handlePlainHTTP(w, r)
+}
+
+// handleConnect tunnels TLS (or any TCP) traffic through a bound connection.
+func (p *proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	dst, f, err := p.dialBound(ctx, r.Host)
+	if err != nil {
+		http.Error(w, "proxy: upstream dial: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer dst.Close()
+	if f != nil {
+		slog.Info("connect", "host", r.Host, "iface", f.cfg.Name)
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "proxy: hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, rw, err := hj.Hijack()
+	if err != nil {
+		http.Error(w, "proxy: hijack: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer clientConn.Close()
+	if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+	if err := rw.Flush(); err != nil {
+		return
+	}
+	done := make(chan struct{}, 2)
+	go func() { io.Copy(dst, clientConn); done <- struct{}{} }()
+	go func() { io.Copy(clientConn, dst); done <- struct{}{} }()
+	<-done
+}
+
+// handlePlainHTTP forwards an absolute-form HTTP request through a bound transport.
+func (p *proxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
+	f := pick(p.ifaces, p.strategy, &p.rr, &p.sticky, p.probeCfg)
+	if f == nil {
+		http.Error(w, "proxy: no interfaces configured", http.StatusBadGateway)
+		return
+	}
+	outReq := r.Clone(r.Context())
+	outReq.RequestURI = ""
+	removeHopHeaders(outReq.Header)
+	f.inflight.Add(1)
+	resp, err := f.transport.RoundTrip(outReq)
+	f.inflight.Add(-1)
+	if err != nil {
+		http.Error(w, "proxy: upstream: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	slog.Info("http", "host", r.URL.Host, "status", resp.StatusCode, "iface", f.cfg.Name)
+	copyHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		slog.Warn("client copy aborted", "err", err)
+	}
+}
+
+var hopHeaders = []string{
+	"Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization",
+	"Te", "Trailer", "Transfer-Encoding", "Upgrade", "Connection",
+}
+
+func removeHopHeaders(h http.Header) {
+	for _, k := range hopHeaders {
+		h.Del(k)
+	}
+}
+
+func copyHeaders(dst, src http.Header) {
+	for k, vs := range src {
+		for _, v := range vs {
+			dst.Add(k, v)
+		}
+	}
+}
+
+// handleFetch serves GET /fetch?url=... with an optional range-split download.
+// The response body is the target file; Content-Length is preserved.
+func (p *proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
+	raw := r.URL.Query().Get("url")
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		http.Error(w, "fetch: url must be http(s) with a host", http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+
+	// Probe with a 1-byte range to learn size and range support.
+	probeCtx, cancelProbe := context.WithTimeout(ctx, time.Duration(p.splitConf.ProbeTimeout)*time.Millisecond)
+	defer cancelProbe()
+	total, ok := p.probeSize(probeCtx, u)
+	if !ok || total < p.splitConf.MinBytes || p.splitConf.Segments <= 1 {
+		p.streamSingle(w, r, u, total)
+		return
+	}
+	p.streamSplit(w, r, u, total)
+}
+
+// probeSize issues Range: bytes=0-0 and parses Content-Range for the total size.
+func (p *proxy) probeSize(ctx context.Context, u *url.URL) (int64, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return 0, false
+	}
+	f := pick(p.ifaces, p.strategy, &p.rr, &p.sticky, p.probeCfg)
+	req.Header.Set("Range", "bytes=0-0")
+	resp, err := f.transport.RoundTrip(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
+	cr := resp.Header.Get("Content-Range") // "bytes 0-0/123456"
+	if resp.StatusCode != http.StatusPartialContent || cr == "" {
+		return 0, false
+	}
+	total, err := strconv.ParseInt(cr[strings.LastIndex(cr, "/")+1:], 10, 64)
+	if err != nil || total <= 0 {
+		return 0, false
+	}
+	return total, true
+}
+
+// streamSingle proxies the whole file through one bound interface.
+func (p *proxy) streamSingle(w http.ResponseWriter, r *http.Request, u *url.URL, total int64) {
+	f := pick(p.ifaces, p.strategy, &p.rr, &p.sticky, p.probeCfg)
+	req := r.Clone(r.Context())
+	req.URL = u
+	req.RequestURI = ""
+	req.Host = u.Host
+	removeHopHeaders(req.Header)
+	f.inflight.Add(1)
+	resp, err := f.transport.RoundTrip(req)
+	f.inflight.Add(-1)
+	if err != nil {
+		http.Error(w, "fetch: upstream: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	slog.Info("fetch-single", "url", u.Host, "bytes", total, "iface", f.cfg.Name)
+	copyHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
+}
+
+// streamSplit downloads the file in N range segments, each bound to a
+// different interface, buffering segments into temp files and streaming the
+// merged result to the client in order.
+func (p *proxy) streamSplit(w http.ResponseWriter, r *http.Request, u *url.URL, total int64) {
+	nSeg := p.splitConf.Segments
+	if nSeg > 16 {
+		nSeg = 16 // cap fan-out to keep server load and temp disk bounded
+	}
+	segSize := total / int64(nSeg)
+
+	type part struct {
+		idx  int
+		path string
+		err  error
+	}
+	results := make([]part, nSeg)
+	var wg sync.WaitGroup
+	tmpDir, err := os.MkdirTemp("", "dualnic-bond-*")
+	if err != nil {
+		http.Error(w, "fetch: temp dir: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	for i := 0; i < nSeg; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			start := int64(i) * segSize
+			end := start + segSize - 1
+			if i == nSeg-1 {
+				end = total - 1 // last segment carries the remainder
+			}
+			f := p.ifaces[uint64(i)%uint64(len(p.ifaces))]
+			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+			if err != nil {
+				results[i] = part{idx: i, err: err}
+				return
+			}
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+			f.inflight.Add(1)
+			resp, err := f.transport.RoundTrip(req)
+			f.inflight.Add(-1)
+			if err != nil {
+				results[i] = part{idx: i, err: err}
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusPartialContent {
+				results[i] = part{idx: i, err: fmt.Errorf("segment %d: status %d", i, resp.StatusCode)}
+				return
+			}
+			path := filepath.Join(tmpDir, strconv.Itoa(i))
+			out, err := os.Create(path)
+			if err != nil {
+				results[i] = part{idx: i, err: err}
+				return
+			}
+			defer out.Close()
+			if _, err = io.Copy(out, resp.Body); err != nil {
+				results[i] = part{idx: i, err: err}
+				return
+			}
+			results[i] = part{idx: i, path: path}
+		}(i)
+	}
+	wg.Wait()
+	for _, res := range results {
+		if res.err != nil {
+			slog.Warn("segment failed", "err", res.err)
+			http.Error(w, "fetch: "+res.err.Error(), http.StatusBadGateway)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	slog.Info("fetch-split", "url", u.Host, "bytes", total, "segments", nSeg)
+	for _, res := range results {
+		in, err := os.Open(res.path)
+		if err != nil {
+			slog.Warn("post-merge open failed; stream truncated", "err", err)
+			return
+		}
+		if _, err := io.Copy(w, in); err != nil {
+			in.Close()
+			return
+		}
+		in.Close()
+	}
+}
+
+// loadConfig reads and validates the JSON configuration file.
+func loadConfig(path string) (*config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	var c config
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if c.Listen == "" {
+		c.Listen = "127.0.0.1:3128"
+	}
+	if c.Strategy != "balanced" && c.Strategy != "round-robin" && c.Strategy != "latency" {
+		return nil, fmt.Errorf("strategy must be balanced|round-robin|latency, got %q", c.Strategy)
+	}
+	if len(c.Interfaces) == 0 {
+		return nil, errors.New("at least one interface is required")
+	}
+	if c.FetchSplit.Segments == 0 {
+		c.FetchSplit.Segments = 4
+	}
+	if c.FetchSplit.MinBytes == 0 {
+		c.FetchSplit.MinBytes = 8 << 20 // 8 MiB
+	}
+	if c.FetchSplit.ProbeTimeout == 0 {
+		c.FetchSplit.ProbeTimeout = 8000
+	}
+	c.Probe = c.Probe.normalize()
+	if c.Strategy == "latency" && len(c.Interfaces) < 2 {
+		// Single interface: latency failover has nothing to switch to; keep it
+		// explicit rather than silently degrading.
+		slog.Warn("latency strategy with fewer than 2 interfaces; falling back to balanced")
+		c.Strategy = "balanced"
+	}
+	return &c, nil
+}
+
+func main() {
+	cfgPath := flag.String("config", "config.json", "path to JSON config")
+	flag.Parse()
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		slog.Error("config error", "err", err)
+		os.Exit(1)
+	}
+
+	p := &proxy{strategy: cfg.Strategy, splitConf: cfg.FetchSplit, probeCfg: cfg.Probe}
+	p.client = &http.Client{Timeout: 5 * time.Minute}
+	for _, ic := range cfg.Interfaces {
+		f, err := newIface(ic)
+		if err != nil {
+			slog.Error("interface config error", "err", err)
+			os.Exit(1)
+		}
+		p.ifaces = append(p.ifaces, f)
+		slog.Info("interface ready", "name", ic.Name, "ip", ic.IP)
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           p,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// Health probes keep per-interface RTT/loss fresh so the latency strategy
+	// can fail over between NICs dynamically.
+	for _, f := range p.ifaces {
+		go probeLoop(ctx, f, cfg.Probe)
+	}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	slog.Info("proxy listening", "addr", cfg.Listen, "strategy", cfg.Strategy, "ifaces", len(p.ifaces))
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("server error", "err", err)
+		os.Exit(1)
+	}
+	for _, f := range p.ifaces {
+		slog.Info("iface totals", "name", f.cfg.Name, "bytes", f.bytes.Load())
+	}
+}

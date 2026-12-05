@@ -1,0 +1,6 @@
+# local configuration contains machine-specific private IPs
+config.json
+# build artifacts
+dualnic-bond.exe
+dualnic-bond
+*.out
