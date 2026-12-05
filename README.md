@@ -42,6 +42,19 @@ curl.exe "http://127.0.0.1:3128/fetch?url=https%3A%2F%2Fexample.com%2Fbig.zip" -
 
 システム全体で使う場合は Windows の「プロキシ設定」に `127.0.0.1:3128` を指定します。
 
+## 自動起動（ターミナル非表示）
+
+スタートアップフォルダの `dualnic-bond-hidden.vbs`（wscript のウィンドウスタイル0）で
+ログオン時に非表示で起動します。二重起動した場合はポート競合で後発プロセスが静かに
+終了するため、常時1インスタンスだけが動きます。
+
+```powershell
+# 停止
+Stop-Process -Name dualnic-bond
+# 手動起動（非表示）
+wscript.exe "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\dualnic-bond-hidden.vbs"
+```
+
 ## 設定 (config.json)
 
 - `listen`: 待ち受けアドレス。**ループバック限定**を推奨（認証なしのため）
