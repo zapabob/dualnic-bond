@@ -152,6 +152,14 @@ go build -o dualnic-bond.exe .
 - **検出したバグ**: `verify-anon.ps1` の `Get-ExitIp` が `[string]$ViaProxy` で `$false` を文字列"False"として受けて真値化し、direct サンプルまでもプロキシ経路になっていた(live検証で発覚)。`[switch]` に修正し再検証で direct/proxy が正しく分離されたことを確認
 - 教訓: PowerShellでboolを渡す引数は `[switch]` を使う。ライブ検証がないバグは単体テストに出ない
 
+### 統合検証(-TorCheck)のlive結果(v0.4.3)
+
+- `\verify-anon.ps1 -Samples 3 -TorCheck`: 出口IP比較と check.torproject.org 判定を1コマンド化
+- 陽性: direct=153.243.212.135(not using Tor) / proxy=185.243.218.231(Tor出口, "configured to use Tor") → result OK, exit 0
+- 陰性(ダイレクトモード): proxy出口=実IP 153.243.212.135 / 両Tor判定が陰性 → result FAIL, exit 1
+- Tor停止時のkill switch(HTTP 502・直接フォールバックなし)は前記どおり再確認済み
+- 退出IPはセッションごとに変動(同一RunScript内の3サンプルはサーキット再利用で同一)
+
 ## リリース記録(同日追記)
 
 - README を全面リライト(2モード構成・匿名化の仕組み・判断材料・設定リファレンス・開発手順に再編)

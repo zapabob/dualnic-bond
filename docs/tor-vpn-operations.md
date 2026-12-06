@@ -154,13 +154,42 @@ curl.exe -x http://127.0.0.1:3128 "https://check.torproject.org/"
 curl.exe "https://check.torproject.org/"
 ```
 
-**live 検証で確認済みの実測値(このPC・Tor expert bundle 16.0.3)**:
+**1コマンドで両方を確認する(推奨)**:
 
-| 経路 | check.torproject.org | 出口IP |
-|---|---|---|
-| プロキシなし(direct) | Sorry. You are not using Tor. | 153.243.212.135 |
-| dualnic-bond → Tor(127.0.0.1:9050) | Congratulations. ... configured to use Tor. | 185.243.218.232(Tor出口リレー) |
+```powershell
+.\verify-anon.ps1 -Samples 3 -TorCheck
+```
 
+- 出口IP比較(direct vs proxy, 3サンプル)と check.torproject.org の判定(proxy経由/direct)を
+  まとめて実施し、総合判定を `result: OK/FAIL` で返します(FAILは終了コード1)
+- `-TorCheck` のTor判定は**ホップ種別による参考情報**です。Torホップなのに陰性なら
+  設定不備のサイン、VPNホップだけなら陰性が正常です
+- 途中切断の回復確認まで含めたい場合は `-Interrupted` と組み合わせてください
+  (bench.ps1 の `/fetch` 向け、CONNECT経路の確認は本スクリプト)
+
+**live 検証で確認済みの実測値(このPC・Tor expert bundle 16.0.3・v0.4.2時点)**:
+
+### 陽性(Torホップ設定時)
+
+```
+direct ip      : 153.243.212.135
+proxy ip #1-3  : 185.243.218.231   (Tor出口リレー)
+tor check (direct) : Sorry. You are not using Tor.
+tor check (proxy)  : Congratulations. This browser is configured to use Tor.
+result         : OK
+```
+
+### 陰性(upstream未設定=ダイレクトモード時の漏れ検出)
+
+```
+direct ip      : 153.243.212.135
+proxy ip #1-2  : 153.243.212.135   (proxy出口=実IP)
+tor check (direct) : Sorry. You are not using Tor.
+tor check (proxy)  : Sorry. You are not using Tor.
+result         : FAIL   (exit 1)
+```
+
+- Tor出口IPはセッションごとに変わります(上記は一例。185.243.218.232/.231 を確認)
 - 最初のホップ(Tor)を停止すると、proxy経由の要求は **HTTP 502 Bad Gateway** になり
   直接経路にはフォールバックしません(意図的な kill switch)。同時にヘルスプローブが
   第一ホップに向くため `iface degraded` が記録されます
