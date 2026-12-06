@@ -4,3 +4,5 @@ config.json
 dualnic-bond.exe
 dualnic-bond
 *.out
+# bench outputs (large local artifacts)
+bench-results/

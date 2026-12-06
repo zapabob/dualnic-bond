@@ -71,21 +71,33 @@ func ewma(old, sample int64) int64 {
 // probeLoop measures TCP-connect RTT through the interface's bound source
 // address until ctx is cancelled. State transitions are logged once, not per
 // sample, to keep the log useful under sustained degradation.
-func probeLoop(ctx context.Context, f *iface, cfg probeConf) {
+//
+// In anonymity mode the target is the first chain hop: once all egress leaves
+// through the chain, that is the only per-NIC path traffic actually uses, so
+// probing an internet address would measure a route no request travels.
+func probeLoop(ctx context.Context, f *iface, cfg probeConf, ch *chain) {
 	interval := time.Duration(cfg.IntervalMs) * time.Millisecond
 	timeout := interval
 	if timeout < 3*time.Second {
 		timeout = 3 * time.Second
+	}
+	target := cfg.Target
+	if ch.depth() > 0 {
+		target = ch.hops[0].hostPort
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	runProbe := func() {
 		start := time.Now()
 		d := net.Dialer{
-			LocalAddr: &net.TCPAddr{IP: net.ParseIP(f.cfg.IP)},
-			Timeout:   timeout,
+			Timeout: timeout,
 		}
-		c, err := d.DialContext(ctx, "tcp", cfg.Target)
+		// Pinning a WAN source address toward a loopback hop would break
+		// routing, so the bind is skipped exactly in that case.
+		if ch.pinFirstHop(f.cfg.IP) {
+			d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(f.cfg.IP)}
+		}
+		c, err := d.DialContext(ctx, "tcp", target)
 		rtt := time.Since(start)
 		if err == nil {
 			c.Close()

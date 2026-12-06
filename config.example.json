@@ -5,8 +5,11 @@
     { "name": "ethernet", "ip": "192.168.1.10" },
     { "name": "wifi", "ip": "192.168.1.20" }
   ],
+  "upstreamProxy": "",
+  "upstreams": [],
+  "chain": { "maxHops": 3, "maxCostMs": 2500 },
   "probe": {
-    "target": "1.1.1.1:443",
+    "target": "1.1.0.1:443",
     "intervalMs": 5000,
     "maxRttMs": 150,
     "maxLossPct": 20

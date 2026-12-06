@@ -12,7 +12,7 @@ func makeIfaces(t *testing.T, ips ...string) []*iface {
 	t.Helper()
 	var out []*iface
 	for i, ip := range ips {
-		f, err := newIface(ifaceConfig{Name: string(rune('a' + i)), IP: ip})
+		f, err := newIface(ifaceConfig{Name: string(rune('a' + i)), IP: ip}, nil)
 		if err != nil {
 			t.Fatalf("newIface(%q): %v", ip, err)
 		}
@@ -22,10 +22,10 @@ func makeIfaces(t *testing.T, ips ...string) []*iface {
 }
 
 func TestNewIfaceRejectsInvalidIP(t *testing.T) {
-	if _, err := newIface(ifaceConfig{Name: "bad", IP: "999.1.1.1"}); err == nil {
+	if _, err := newIface(ifaceConfig{Name: "bad", IP: "999.1.1.1"}, nil); err == nil {
 		t.Fatal("expected error for invalid IP")
 	}
-	if _, err := newIface(ifaceConfig{Name: "bad", IP: "not-an-ip"}); err == nil {
+	if _, err := newIface(ifaceConfig{Name: "bad", IP: "not-an-ip"}, nil); err == nil {
 		t.Fatal("expected error for non-IP string")
 	}
 }

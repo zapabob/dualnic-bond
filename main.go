@@ -9,8 +9,15 @@
 //   - The /fetch?url= endpoint splits one large download into HTTP Range
 //     segments bound to different interfaces, which speeds up single-file
 //     downloads from servers that support ranges.
-//   - Listens on loopback only; there is no authentication because the proxy
-//     is not intended to be reachable from other hosts.
+//   - Direct mode (no upstreams configured) is NOT anonymous: destinations
+//     see the ISP-assigned exit address and the ISP sees the destinations.
+//   - With upstreams configured, every connection is chained through proxy
+//     hops (SOCKS5/HTTP CONNECT, e.g. free VPN clients). Destination names
+//     are resolved at the exit hop, the destination sees only the exit
+//     address, and the ISP sees only the first hop.
+//   - Listens on loopback only; the address is validated and there is no
+//     authentication because the proxy is not intended to be reachable from
+//     other hosts.
 package main
 
 import (
@@ -37,11 +44,19 @@ import (
 
 // config is the on-disk configuration shape.
 type config struct {
-	Listen     string         `json:"listen"`     // e.g. "127.0.0.1:3128"
+	Listen     string         `json:"listen"`     // e.g. "127.0.0.1:3128" (loopback only)
 	Strategy   string         `json:"strategy"`   // "balanced", "round-robin" or "latency"
 	Interfaces []ifaceConfig  `json:"interfaces"` // physical NICs to use
 	FetchSplit fetchSplitConf `json:"fetchSplit"`
 	Probe      probeConf      `json:"probe"` // RTT/loss probing for the latency strategy
+	// Anonymity mode: hop candidates. Both forms are merged into one pool;
+	// upstreamProxy is the single-hop shorthand, upstreams the pool that the
+	// knapsack planner chooses from.
+	UpstreamProxy string           `json:"upstreamProxy"` // e.g. "socks5://127.0.0.1:9050"
+	Upstreams     []upstreamConfig `json:"upstreams"`     // candidate hops
+	Chain         chainConf        `json:"chain"`         // planner bounds
+
+	hops []*upstream // parsed pool, filled by loadConfig
 }
 
 type ifaceConfig struct {
@@ -66,15 +81,34 @@ type iface struct {
 
 // newIface builds the per-NIC dialer and transport. LocalAddr binding makes
 // every connection opened through this iface go out over that physical NIC.
-func newIface(cfg ifaceConfig) (*iface, error) {
+//
+// When ch is non-nil (anonymity mode) the transport dials through the hop
+// chain instead: the NIC source address only pins the connection toward the
+// first hop, and name resolution happens at the exit hop.
+func newIface(cfg ifaceConfig, ch *chain) (*iface, error) {
 	ip := net.ParseIP(cfg.IP)
 	if ip == nil {
 		return nil, fmt.Errorf("interface %q: invalid IP %q", cfg.Name, cfg.IP)
 	}
 	local := &net.TCPAddr{IP: ip}
-	dialer := &net.Dialer{LocalAddr: local, Timeout: 15 * time.Second}
+	var dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	switch {
+	case ch == nil:
+		dialer := &net.Dialer{LocalAddr: local, Timeout: 15 * time.Second}
+		dialContext = dialer.DialContext
+	case isLoopbackHost(ch.hops[0].hostPort):
+		// Loopback first hop (local VPN client): binding a WAN source address
+		// would make the loopback route unreachable.
+		dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return ch.dial(ctx, addr, "")
+		}
+	default:
+		dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return ch.dial(ctx, addr, cfg.IP)
+		}
+	}
 	transport := &http.Transport{
-		DialContext:         dialer.DialContext,
+		DialContext:         dialContext,
 		MaxIdleConns:        64,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     90 * time.Second,
@@ -148,13 +182,20 @@ type proxy struct {
 	sticky    atomic.Pointer[iface] // last latency-strategy choice
 	splitConf fetchSplitConf
 	probeCfg  probeConf
+	chain     *chain       // anonymity mode hop chain; nil = direct
 	client    *http.Client // unbound fallback for resilience
 }
 
 // dialBound dials host:port through the next iface chosen by the strategy.
 // If the bound dial fails (NIC down, DHCP changed the IP) it falls back to the
 // system default route so that a dead NIC degrades service instead of ending it.
+//
+// In anonymity mode the hop chain owns the dial: connections only ever leave
+// through the chain, and a failed chain never degrades to the bare ISP route.
 func (p *proxy) dialBound(ctx context.Context, hostPort string) (net.Conn, *iface, error) {
+	if p.chain != nil {
+		return p.dialViaChain(ctx, hostPort)
+	}
 	for {
 		f := pick(p.ifaces, p.strategy, &p.rr, &p.sticky, p.probeCfg)
 		if f == nil {
@@ -175,6 +216,30 @@ func (p *proxy) dialBound(ctx context.Context, hostPort string) (net.Conn, *ifac
 	}
 	c, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", hostPort)
 	return c, nil, err
+}
+
+// dialViaChain opens hostPort through the anonymizing hop chain. The chosen
+// iface only pins the source address of the first hop connection (skipped for
+// loopback hops), and a chain failure is returned as an error instead of
+// falling back to a direct dial that would expose the ISP route.
+func (p *proxy) dialViaChain(ctx context.Context, hostPort string) (net.Conn, *iface, error) {
+	f := pick(p.ifaces, p.strategy, &p.rr, &p.sticky, p.probeCfg)
+	bindIP := ""
+	if f != nil {
+		bindIP = f.cfg.IP
+		f.inflight.Add(1)
+	}
+	c, err := p.chain.dial(ctx, hostPort, bindIP)
+	if err != nil {
+		if f != nil {
+			f.inflight.Add(-1)
+		}
+		return nil, nil, fmt.Errorf("chain dial %s: %w (no direct fallback in anonymity mode)", hostPort, err)
+	}
+	if f != nil {
+		c = &countingConn{Conn: c, iface: f}
+	}
+	return c, f, nil
 }
 
 // countingConn accounts per-NIC traffic for the balanced strategy and logs.
@@ -385,14 +450,39 @@ func (p *proxy) probeSize(ctx context.Context, u *url.URL) (int64, bool) {
 	return total, true
 }
 
+// fetchForwardHeaders is the explicit allowlist of client headers that /fetch
+// relays to the destination. Credential-bearing headers (Cookie,
+// Authorization, Proxy-Authorization) are deliberately excluded: /fetch is a
+// download helper, not the caller's identity, and forwarding them would hand
+// the destination identifiers the caller never meant to expose. This keeps
+// the leak independent of the anonymity mode.
+var fetchForwardHeaders = []string{"Accept", "Accept-Language"}
+
+// filteredFetchRequest builds a fresh outbound request for u carrying only the
+// allowlisted client headers, so nothing else can ride along to the
+// destination.
+func filteredFetchRequest(r *http.Request, u *url.URL) (*http.Request, error) {
+	out, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	out.Host = u.Host
+	for _, k := range fetchForwardHeaders {
+		for _, v := range r.Header.Values(k) {
+			out.Header.Add(k, v)
+		}
+	}
+	return out, nil
+}
+
 // streamSingle proxies the whole file through one bound interface.
 func (p *proxy) streamSingle(w http.ResponseWriter, r *http.Request, u *url.URL, total int64) {
 	f := pick(p.ifaces, p.strategy, &p.rr, &p.sticky, p.probeCfg)
-	req := r.Clone(r.Context())
-	req.URL = u
-	req.RequestURI = ""
-	req.Host = u.Host
-	removeHopHeaders(req.Header)
+	req, err := filteredFetchRequest(r, u)
+	if err != nil {
+		http.Error(w, "fetch: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 	f.inflight.Add(1)
 	resp, err := f.transport.RoundTrip(req)
 	f.inflight.Add(-1)
@@ -558,6 +648,35 @@ func loadConfig(path string) (*config, error) {
 	if len(c.Interfaces) == 0 {
 		return nil, errors.New("at least one interface is required")
 	}
+	if err := requireLoopbackListen(c.Listen); err != nil {
+		return nil, err
+	}
+	// Chain bounds stay as configured here; buildChain normalizes them against
+	// the real candidate pool (which includes the single-hop shorthand).
+	for _, ic := range c.Upstreams {
+		u, err := parseUpstream(ic)
+		if err != nil {
+			return nil, err
+		}
+		c.hops = append(c.hops, u)
+	}
+	// The single-hop shorthand joins the same pool, deduplicated by address.
+	if c.UpstreamProxy != "" {
+		dup := false
+		for _, u := range c.hops {
+			if u.url.String() == c.UpstreamProxy {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			u, err := parseUpstream(upstreamConfig{Proxy: c.UpstreamProxy})
+			if err != nil {
+				return nil, err
+			}
+			c.hops = append(c.hops, u)
+		}
+	}
 	if c.FetchSplit.Segments == 0 {
 		c.FetchSplit.Segments = 4
 	}
@@ -577,10 +696,30 @@ func loadConfig(path string) (*config, error) {
 	return &c, nil
 }
 
+// requireLoopbackListen rejects listen addresses that would expose the
+// unauthenticated proxy beyond this host. The proxy has no authentication, so
+// a non-loopback bind is an open proxy for anything on the path.
+func requireLoopbackListen(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("listen must be host:port, got %q: %v", addr, err)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen host %q is not loopback: this proxy has no authentication and must stay on 127.0.0.1/::1 (use SSH port forwarding for remote access)",
+			host)
+	}
+	return nil
+}
+
 func main() {
 	cfgPath := flag.String("config", "config.json", "path to JSON config")
-	fetchURL := flag.String("fetch", "", "download a URL through the running proxy with automatic range-split, then exit")
+	fetchURL := flag.String("fetch", "", "download a URL through the running proxy with automatic range-split, then exit; '-' reads the URL from stdin so signed URLs stay out of process listings")
 	outPath := flag.String("o", "", "output file for -fetch (default: basename of the URL path)")
+	showPlan := flag.Bool("plan", false, "print the planned anonymity chain and exit")
 	flag.Parse()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
@@ -589,7 +728,36 @@ func main() {
 		slog.Error("config error", "err", err)
 		os.Exit(1)
 	}
+	if *showPlan {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ch, err := buildChain(ctx, cfg.Upstreams, cfg.Chain, cfg.UpstreamProxy)
+		if err != nil {
+			slog.Error("chain planning failed", "err", err)
+			os.Exit(1)
+		}
+		if ch.depth() == 0 {
+			fmt.Println("no upstreams configured: direct mode (not anonymous)")
+			return
+		}
+		for i, u := range ch.hops {
+			fmt.Printf("hop %d: %s (%s) cost=%dms value=%d\n", i+1, u.hostPort, u.url.Scheme, u.costMs(), u.value)
+		}
+		return
+	}
 	if *fetchURL != "" {
+		if *fetchURL == "-" {
+			line, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				slog.Error("reading URL from stdin failed", "err", err)
+				os.Exit(1)
+			}
+			*fetchURL = strings.TrimSpace(string(line))
+			if *fetchURL == "" {
+				slog.Error("empty URL on stdin")
+				os.Exit(1)
+			}
+		}
 		if err := runFetchHelper(cfg.Listen, *fetchURL, *outPath); err != nil {
 			slog.Error("fetch failed", "err", err)
 			os.Exit(1)
@@ -597,10 +765,22 @@ func main() {
 		return
 	}
 
-	p := &proxy{strategy: cfg.Strategy, splitConf: cfg.FetchSplit, probeCfg: cfg.Probe}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Anonymity mode: parse and measure the hop pool, then plan the chain.
+	// buildChain returns nil only when no upstream is configured, which keeps
+	// the direct (non-anonymous) default behaviour.
+	ch, err := buildChain(ctx, cfg.Upstreams, cfg.Chain, cfg.UpstreamProxy)
+	if err != nil {
+		slog.Error("chain error", "err", err)
+		os.Exit(1)
+	}
+
+	p := &proxy{strategy: cfg.Strategy, splitConf: cfg.FetchSplit, probeCfg: cfg.Probe, chain: ch}
 	p.client = &http.Client{Timeout: 5 * time.Minute}
 	for _, ic := range cfg.Interfaces {
-		f, err := newIface(ic)
+		f, err := newIface(ic, ch)
 		if err != nil {
 			slog.Error("interface config error", "err", err)
 			os.Exit(1)
@@ -615,12 +795,11 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	// Health probes keep per-interface RTT/loss fresh so the latency strategy
-	// can fail over between NICs dynamically.
+	// can fail over between NICs dynamically. In anonymity mode they measure
+	// the first hop, which is the only per-NIC path that exists.
 	for _, f := range p.ifaces {
-		go probeLoop(ctx, f, cfg.Probe)
+		go probeLoop(ctx, f, cfg.Probe, ch)
 	}
 	go func() {
 		<-ctx.Done()
@@ -629,7 +808,8 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	slog.Info("proxy listening", "addr", cfg.Listen, "strategy", cfg.Strategy, "ifaces", len(p.ifaces))
+	slog.Info("proxy listening", "addr", cfg.Listen, "strategy", cfg.Strategy,
+		"ifaces", len(p.ifaces), "chain_depth", ch.depth())
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("server error", "err", err)
 		os.Exit(1)
