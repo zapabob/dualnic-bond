@@ -169,15 +169,22 @@ curl.exe "https://check.torproject.org/"
 
 **live 検証で確認済みの実測値(このPC・Tor expert bundle 16.0.3・v0.4.2時点)**:
 
-### 陽性(Torホップ設定時)
+### 陽性(Torホップ設定時・**実運用手順の通し実行で確認**)
+
+導入手順どおり、Tor Browser 16.0.3(公式・sha256検証済み)を起動し、
+`config.json` に `upstreamProxy: socks5://127.0.0.1:9150` を1行追加した状態で
+`dualnic-bond.exe` を起動 → `.\verify-anon.ps1 -Samples 3 -TorCheck`:
 
 ```
 direct ip      : 153.243.212.135
-proxy ip #1-3  : 185.243.218.231   (Tor出口リレー)
+proxy ip #1-3  : 45.66.35.13        (Tor出口リレー)
 tor check (direct) : Sorry. You are not using Tor.
 tor check (proxy)  : Congratulations. This browser is configured to use Tor.
 result         : OK
 ```
+
+- Tor Browser 使用時も Tor expert bundle 使用時も同じ手順でOKになることを確認済み
+- 出口IPはセッションごとに変わります(実行例: 185.243.218.231 / 45.66.35.13)
 
 ### 陰性(upstream未設定=ダイレクトモード時の漏れ検出)
 
@@ -189,7 +196,7 @@ tor check (proxy)  : Sorry. You are not using Tor.
 result         : FAIL   (exit 1)
 ```
 
-- Tor出口IPはセッションごとに変わります(上記は一例。185.243.218.232/.231 を確認)
+- Tor出口IPはセッションごとに変わります(実行例: 185.243.218.231 / 45.66.35.13)
 - 最初のホップ(Tor)を停止すると、proxy経由の要求は **HTTP 502 Bad Gateway** になり
   直接経路にはフォールバックしません(意図的な kill switch)。同時にヘルスプローブが
   第一ホップに向くため `iface degraded` が記録されます

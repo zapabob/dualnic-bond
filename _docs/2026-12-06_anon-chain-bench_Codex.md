@@ -160,6 +160,17 @@ go build -o dualnic-bond.exe .
 - Tor停止時のkill switch(HTTP 502・直接フォールバックなし)は前記どおり再確認済み
 - 退出IPはセッションごとに変動(同一RunScript内の3サンプルはサーキット再利用で同一)
 
+### 実運用手順の通し実行(Tor Browser・v0.4.3時点)
+
+- 導入手順どおり **Tor Browser 16.0.3**(公式dist・sha256検証済み 824eecb6...)を起動
+- 実config.json(ethernet 192.168.1.4 / wifi2-rz616 192.168.1.7, latency)に
+  `"upstreamProxy": "socks5://127.0.0.1:9150"` を1行追加 → `dualnic-bond.exe` 起動
+  (listen は既存実インスタンス3128と競合しないよう 13528 に変更。実インスタンスは非操作)
+- `.\verify-anon.ps1 -Samples 3 -TorCheck`: direct=153.243.212.135(not using Tor) /
+  proxy=45.66.35.13(Tor出口, "configured to use Tor") → **result OK, exit 0**
+- 運用ミスの記録: firefox後片付けで `ProcessName -eq 'firefox'` を含めたため、
+  利用中の別Firefoxが起動していれば終了してしまった。以後は実行パスで限定する
+
 ## リリース記録(同日追記)
 
 - README を全面リライト(2モード構成・匿名化の仕組み・判断材料・設定リファレンス・開発手順に再編)
