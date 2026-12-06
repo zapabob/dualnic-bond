@@ -141,3 +141,12 @@ go build -o dualnic-bond.exe .
 5. ループバック強制によりリモート運用の利便性が下がったため、SSHポート転送の手順をREADMEに明記
    (現状は一言のみ)
 6. 市場・支払意思の検証(仮顧客インタビュー)は別タスクとして計画
+
+## リリース記録(同日追記)
+
+- README を全面リライト(2モード構成・匿名化の仕組み・判断材料・設定リファレンス・開発手順に再編)
+- コミット: `b0ce5eb` feat: anonymizing upstream hop chain with knapsack planning + benchmark tooling(13ファイル, +2468/-66)
+- タグ: `v0.4.0`(注釈付き)。直前リリースは v0.3.0(= 25a9edc)
+- プッシュ: `origin main`(25a9edc..b0ce5eb)、`origin v0.4.0`(新規) 完了
+- 未追記ファイル: `dualnic-bond.exe~`(追跡済みバイナリバックアップ)は意図的にステージせず作業ツリーに残置
+- .gitignore は既存規則を保持したまま `bench-results/` を追加

@@ -133,6 +133,16 @@ Torではセグメント/接続ごとに出口IPが変わり得るため、分�
 - このプロキシのログには接続先ホスト名が記録されます（ローカルのみ）
 - `/fetch` は呼び出し側の `Cookie` / `Authorization` を**転送しません**（許可リストは
   `Accept` / `Accept-Language` のみ。匿名モードかどうかに関わらず適用）
+- ブラウザの指紋・Cookie・ログイン状態・WebRTCは守れません（Tor Browser か隔離プロファイルを推奨）
+
+### Tor / 無料VPNでの実運用
+
+設定レシピ・検証手順・運用・トラブルシュートは **[`docs/tor-vpn-operations.md`](docs/tor-vpn-operations.md)** にまとめています。
+
+```powershell
+# 出口IPで匿名化が効いているか検証（direct と proxy の出口を比較）
+.\verify-anon.ps1 -Samples 2
+```
 
 ## latency 戦略（RTT動的調整・「普段は有線優先」）
 
