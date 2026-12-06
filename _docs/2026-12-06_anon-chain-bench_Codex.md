@@ -142,6 +142,16 @@ go build -o dualnic-bond.exe .
    (現状は一言のみ)
 6. 市場・支払意思の検証(仮顧客インタビュー)は別タスクとして計画
 
+## ライブ検証記録(Tor expert bundle 16.0.3・同日追記)
+
+- 取得元: `https://dist.torproject.org/torbrowser/16.0.3/tor-expert-bundle-windows-x86_64-16.0.3.tar.gz`(公式)。sha256 は `sha256sums-signed-build.txt` の公式値と一致(b70cabe2…a9f1)。OpenPGP署名そのものの検証は未実施(信頼基点の公開鍵未持有のため)
+- `tor.exe -f torrc`(SocksPort 127.0.0.1:9050, DataDirectory はtemp)で Bootstrapped 100%
+- `upstreamProxy: socks5://127.0.0.1:9050` で起動 → `-plan` は `hop 1: 127.0.0.1:9050 (socks5) cost=0ms value=100`
+- **出口IP検証**: direct=153.243.212.135(not using Tor) / dualnic-bond経由=185.243.218.232(configured to use Tor, Tor出口リレー)
+- **kill switch 検証**: Tor停止後もプロセスは生存し、要求は HTTP 502 Bad Gateway(直接フォールバックなし)。ヘルスプローブが第一ホップを見て `iface degraded`
+- **検出したバグ**: `verify-anon.ps1` の `Get-ExitIp` が `[string]$ViaProxy` で `$false` を文字列"False"として受けて真値化し、direct サンプルまでもプロキシ経路になっていた(live検証で発覚)。`[switch]` に修正し再検証で direct/proxy が正しく分離されたことを確認
+- 教訓: PowerShellでboolを渡す引数は `[switch]` を使う。ライブ検証がないバグは単体テストに出ない
+
 ## リリース記録(同日追記)
 
 - README を全面リライト(2モード構成・匿名化の仕組み・判断材料・設定リファレンス・開発手順に再編)

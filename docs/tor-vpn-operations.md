@@ -139,9 +139,31 @@ HTTP CONNECTタイプのプロキシは `"proxy": "http://127.0.0.1:8080"` の�
 ```
 
 - proxy の出口が **direct と異なる** こと。同じなら漏れ(設定ミスまたは未接続)
-- Tor ではサンプルごとに出口が変わります(正常)
+- Tor でも**連続サンプルが同じ出口になることは普通です**(サーキットは約10分
+  再利用されます)。"同じ出口" だけでVPN-likeと判断せず、check.torproject.org で
+   Tor判定の肯定応答を取るのが最も確実です
 - ループバックだけの検査用チェーンでは両者が同じアドレスになります
   (出口がこのマシンなので)。警告はTor/VPN経路で確認してください
+
+**Tor判定の正(check.torproject.org)**:
+
+```powershell
+# proxy経由。Torなら "Congratulations. This browser is configured to use Tor."
+curl.exe -x http://127.0.0.1:3128 "https://check.torproject.org/"
+# 比較用: proxyなし。Torでなければ "Sorry. You are not using Tor."
+curl.exe "https://check.torproject.org/"
+```
+
+**live 検証で確認済みの実測値(このPC・Tor expert bundle 16.0.3)**:
+
+| 経路 | check.torproject.org | 出口IP |
+|---|---|---|
+| プロキシなし(direct) | Sorry. You are not using Tor. | 153.243.212.135 |
+| dualnic-bond → Tor(127.0.0.1:9050) | Congratulations. ... configured to use Tor. | 185.243.218.232(Tor出口リレー) |
+
+- 最初のホップ(Tor)を停止すると、proxy経由の要求は **HTTP 502 Bad Gateway** になり
+  直接経路にはフォールバックしません(意図的な kill switch)。同時にヘルスプローブが
+  第一ホップに向くため `iface degraded` が記録されます
 
 ### 3.3 DNS漏れの確認
 

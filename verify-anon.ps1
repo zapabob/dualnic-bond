@@ -36,22 +36,27 @@ param(
 $ErrorActionPreference = "Stop"
 
 function Get-ExitIp {
-    param([string]$ViaProxy)
-    $curlArgs = @("-s", "--max-time", "20", $EchoUrl)
+    # switch で判定する(string にして $false を渡すと "False"(非空)=真になり、
+    # direct サンプルまでプロキシ経路になってしまう)
+    param([switch]$ViaProxy)
     if ($ViaProxy) {
         $curlArgs = @("-s", "--max-time", "20", "-x", "http://$ProxyAddr", $EchoUrl)
     }
+    else {
+        $curlArgs = @("-s", "--max-time", "20", $EchoUrl)
+    }
     $out = & curl.exe @curlArgs 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $out) {
-        throw "request failed (curl exit $LASTEXITCODE) via $(if ($ViaProxy) { "proxy $ProxyAddr" } else { 'direct' })"
+        $via = if ($ViaProxy) { "proxy $ProxyAddr" } else { "direct" }
+        throw "request failed (curl exit $LASTEXITCODE) via $via"
     }
     return ($out | Out-String).Trim()
 }
 
-$direct = Get-ExitIp -ViaProxy $false
+$direct = Get-ExitIp
 $proxyIps = @()
 for ($i = 1; $i -le $Samples; $i++) {
-    $proxyIps += Get-ExitIp -ViaProxy $true
+    $proxyIps += Get-ExitIp -ViaProxy
 }
 
 Write-Host "direct ip      : $direct"
