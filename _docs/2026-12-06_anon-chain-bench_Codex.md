@@ -171,6 +171,25 @@ go build -o dualnic-bond.exe .
 - 運用ミスの記録: firefox後片付けで `ProcessName -eq 'firefox'` を含めたため、
   利用中の別Firefoxが起動していれば終了してしまった。以後は実行パスで限定する
 
+### 高速かつ匿名の定量測(v0.4.3時点・docs/tor-vpn-operations.md に同じ値を記載)
+
+同一ファイル(tor-0.4.9.18.tar.gz 11,189,519B)・Runs 2・全SHA-256一致:
+
+| シナリオ | 手法 | 時間 | 備筆 |
+|---|---|---|---|
+| anon-tor-single | curl直通 | 2.2〜2.5s(≈4.8MB/s) | 匿名なし基準 |
+| anon-tor-single | Tor・segments=1 | 9.4〜13.1s(≈0.9〜1.2MB/s) | 匿名の代償≈1/5 |
+| anon-tor-split4 | Tor・segments=4 | 12.8〜13.1s | 分割で加速せず |
+| direct-2nic-split4 | 2NIC・segments=4 | 0.9〜4.4s | 同一ルーターでは噪声内 |
+
+- 結論: **Tor匿名は速度が約1/5、かつ /fetch 分割(並列Tor回路)でも合算帯域は上がらない**
+  (ボトルネックはTor出口/クライアント側)。速度も要するならVPNホップ+分割構成
+- 分割時のピーク一時ディスク ≈ ファイルサイズの2〜3倍(計測)。bench.ps1 の
+  Measure-TempPeak は wildcard展開(-LiteralPath不可)とJob終了時return不可の
+  2バグをライブ測中に発見・修正
+- speed.cloudflare.com のテストURLは本環境では403(直通でも)のため、
+  Range対応の公式distから同ファイルを使用
+
 ## リリース記録(同日追記)
 
 - README を全面リライト(2モード構成・匿名化の仕組み・判断材料・設定リファレンス・開発手順に再編)

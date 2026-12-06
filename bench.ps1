@@ -74,13 +74,18 @@ function Measure-TempPeak {
         while ($true) {
             $total = 0
             foreach ($p in $watch) {
-                if (Test-Path -LiteralPath $p) {
-                    $sum = (Get-ChildItem -LiteralPath $p -Recurse -File -ErrorAction SilentlyContinue |
+                # -LiteralPath はワイルドカードを展開しないため -Path を使う
+                # (dualnic-bond-* の一時ディレクトリを拾う)
+                if (Test-Path -Path $p) {
+                    $sum = (Get-ChildItem -Path $p -Recurse -File -ErrorAction SilentlyContinue |
                         Measure-Object -Property Length -Sum).Sum
                     if ($sum) { $total += $sum }
                 }
             }
             if ($total -gt $peak) { $peak = $total }
+            # 毎サイクル現在の peak を出力する(Stop-Job で終了するため
+            # 最後にまとめて return すると呼び出し側が受け取れない)
+            $peak
             Start-Sleep -Milliseconds $ms
         }
     }
@@ -149,7 +154,7 @@ function Invoke-Method {
     finally {
         $sw.Stop()
         Stop-Job $sampler -ErrorAction SilentlyContinue | Out-Null
-        $peak = ($sampler | Receive-Job)
+        $peak = ($sampler | Receive-Job | Select-Object -Last 1)
         Remove-Job $sampler -Force -ErrorAction SilentlyContinue
     }
     if (-not $ok) {
