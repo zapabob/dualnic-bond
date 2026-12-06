@@ -6,3 +6,5 @@ dualnic-bond
 *.out
 # bench outputs (large local artifacts)
 bench-results/
+# tracked build backup we no longer commit
+dualnic-bond.exe~
