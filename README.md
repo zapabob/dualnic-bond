@@ -5,6 +5,13 @@
 通常の通信は最速の1本で通す——**ローカルAI開発者や少人数制作チームの「大きいものを待つ時間」を
 削る道具**です。
 
+## アーキテクチャ図
+
+![dualnic-bond architecture](docs/architecture.png)
+
+- インタラクティブ版(SVG、レジェンド/凡例/注記つき): [docs/architecture.html](docs/architecture.html)
+- Tor / 無料VPN での実運用ガイド: [docs/tor-vpn-operations.md](docs/tor-vpn-operations.md)
+
 ```powershell
 go build -o dualnic-bond.exe .
 .\dualnic-bond.exe -config .\config.json
